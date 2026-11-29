@@ -90,14 +90,19 @@ The app passes `MockClient()` in "Heuristic only" mode, not `None`. Because `Moc
 **3. Missed issue (`mixed_issues.py`).**
 `return x / y` inside `except: return 0` hides a `ZeroDivisionError` and returns a misleading `0`. The heuristics flag the bare `except`, but the fix (`except Exception as e:`) still swallows the error and returns 0, so the real logic bug remains. The `e` variable is also unused.
 
-**4. False negative on a "weird" input.**
+**4. Misleading trace when the API fails (observed in Gemini mode).**
+My first Gemini run used an invalid credential (Google returned `401 UNAUTHENTICATED`). `GeminiClient.complete()` catches *every* exception and returns `""`, so the agent never sees the real error. Its trace said *"LLM output was not parseable JSON. Falling back to heuristics"* and *"LLM returned empty output"*. Those messages blame the model's formatting for what was really an authentication failure. The `"API Error"` branch in `analyze()` and the UI warning that depends on it can never trigger. The results looked identical to heuristic mode, so without reading the trace carefully a user would think Gemini had run and agreed with the heuristics. The fallback kept the agent *safe* (risk decisions were unchanged), but it made the agent *dishonest about its own state*.
+
+**5. False negative on a "weird" input.**
 A file containing only a comment gets "low risk, auto-fix YES". That's harmless here, but it shows that "no issues found" is treated the same as "safe", even when there is nothing to analyze.
 
 ---
 
 ## 6) Heuristic vs Gemini comparison
 
-> **TODO: run `python run_gemini_compare.py` after adding `GEMINI_API_KEY` to `.env`, then complete this section.**
+**Run 1 (invalid credential, `mixed_issues.py`, `print_spam.py`, `cleanish.py`):** Every Gemini call failed with 401. Gemini mode produced *exactly* the same issues, fixes, scores and auto-fix decisions as heuristic mode, because both steps silently fell back to heuristics (see failure mode #4). Only the trace showed the difference ("Using LLM analyzer" → "Falling back to heuristics"). Lesson: matching outputs across modes doesn't prove the model agreed with you. It may mean the model never ran.
+
+> **TODO: re-run `python run_gemini_compare.py` with a valid AI Studio key and complete the rest of this section.**
 
 Questions to answer from that output:
 - What did Gemini detect that heuristics did not? (Expectation: the division-by-zero masking in `mixed_issues.py`, the unclosed file in `flaky_try_except.py`.)
@@ -126,3 +131,5 @@ Questions to answer from that output:
 3. **Part 4, guardrail:** Over-editing check. If line similarity < 50%, then −30 and `should_autofix` is forced to False regardless of score.
 
 **Proposed next improvement (low complexity):** Make "Heuristic only" mode truly offline by passing `client=None` instead of `MockClient()` in `bughound_app.py`. Also add an agent-level check in `propose_fix` that falls back to the heuristic fixer if an LLM rewrite drops function definitions that existed in the original (`def` names in the original ⊄ `def` names in the fix). This would turn failure mode #2 from "show a destructive fix and block it" into "never propose it". It can be tested with the same `ScriptedClient` pattern.
+
+A second small fix, from failure mode #4: let `GeminiClient.complete()` re-raise API exceptions instead of returning `""`. The agent already has `try/except` blocks that log `"API Error: ..."` and fall back, so the trace and the UI warning would finally tell the truth about *why* it fell back.
