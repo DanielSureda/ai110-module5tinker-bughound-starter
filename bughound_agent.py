@@ -8,6 +8,9 @@ from reliability.risk_assessor import assess_risk
 # Directory where prompt templates live, relative to this file
 PROMPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
 
+# Severities the risk assessor knows how to score.
+VALID_SEVERITIES = {"Low", "Medium", "High"}
+
 
 def _load_prompt(filename: str) -> str:
     """Load a prompt template from the prompts/ folder."""
@@ -87,6 +90,18 @@ class BugHoundAgent:
 
         if issues is None:
             self._log("ANALYZE", "LLM output was not parseable JSON. Falling back to heuristics.")
+            return self._heuristic_analyze(code_snippet)
+
+        # Reliability change (Part 2): validate the model's severities.
+        # The risk assessor only penalizes Low/Medium/High, so an issue labelled
+        # "Critical" or "Unknown" would silently cost 0 points and could let an
+        # unsafe fix auto-apply. If the model breaks the contract, don't trust it.
+        invalid = [i for i in issues if i.get("severity") not in VALID_SEVERITIES or not i.get("msg")]
+        if invalid:
+            self._log(
+                "ANALYZE",
+                f"LLM returned {len(invalid)} issue(s) with invalid severity or empty msg. Falling back to heuristics.",
+            )
             return self._heuristic_analyze(code_snippet)
 
         return issues
@@ -192,10 +207,12 @@ class BugHoundAgent:
         for item in arr:
             if not isinstance(item, dict):
                 continue
+            # Normalize case ("high" -> "High") so harmless formatting drift is accepted.
+            severity = str(item.get("severity", "Unknown")).strip().capitalize()
             issues.append(
                 {
                     "type": str(item.get("type", "Issue")),
-                    "severity": str(item.get("severity", "Unknown")),
+                    "severity": severity,
                     "msg": str(item.get("msg", "")).strip(),
                 }
             )

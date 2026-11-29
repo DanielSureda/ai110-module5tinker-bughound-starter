@@ -1,4 +1,18 @@
-from typing import Dict, List
+import difflib
+import keyword
+import re
+from typing import Dict, List, Set
+
+# Minimum line-level similarity between original and fixed code before we
+# consider the fix an over-edit (0.0 = everything changed, 1.0 = identical).
+OVER_EDIT_SIMILARITY = 0.5
+
+_CALL_RE = re.compile(r"\b([A-Za-z_][\w.]*)\s*\(")
+
+
+def _called_names(code: str) -> Set[str]:
+    """Names that appear in call position, e.g. print(, logging.info(, open(."""
+    return {name for name in _CALL_RE.findall(code) if not keyword.iskeyword(name)}
 
 
 def assess_risk(
@@ -62,6 +76,23 @@ def assess_risk(
         score -= 5
         reasons.append("Bare except was modified, verify correctness.")
 
+    # Part 3 - new risk signal: the fix calls functions the original never called.
+    # Example: print("Hello", name) -> logging.info("Hello", name) looks like a
+    # "style" fix but changes runtime behavior (and here raises a formatting error).
+    new_calls = sorted(_called_names(fixed_code) - _called_names(original_code))
+    if new_calls:
+        score -= 25
+        reasons.append(f"Fix introduces new function calls ({', '.join(new_calls)}); runtime behavior may change.")
+
+    # Part 4 - over-editing guardrail: a "minimal" fix should keep most lines intact.
+    similarity = difflib.SequenceMatcher(None, original_lines, fixed_lines).ratio()
+    over_edited = similarity < OVER_EDIT_SIMILARITY
+    if over_edited:
+        score -= 30
+        reasons.append(
+            f"Fix rewrites too much of the code (line similarity {similarity:.0%} < {OVER_EDIT_SIMILARITY:.0%}); possible over-editing."
+        )
+
     # ----------------------------
     # Clamp score
     # ----------------------------
@@ -80,7 +111,8 @@ def assess_risk(
     # ----------------------------
     # Auto-fix policy
     # ----------------------------
-    should_autofix = level == "low"
+    # An over-edited fix always needs a human, whatever the score says.
+    should_autofix = level == "low" and not over_edited
 
     if not reasons:
         reasons.append("No significant risks detected.")
