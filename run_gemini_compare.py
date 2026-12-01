@@ -8,6 +8,7 @@ Usage:
     python run_gemini_compare.py                       # default 3 files
     python run_gemini_compare.py sample_code/cleanish.py
 """
+import os
 import sys
 
 from dotenv import load_dotenv
@@ -40,7 +41,8 @@ def show(label, result):
 def main():
     load_dotenv()
     files = sys.argv[1:] or DEFAULT_FILES
-    gemini = GeminiClient()
+    # "gemini-flash-lite-latest" and "gemini-2.5-flash" returned 404 for a new key.
+    gemini = GeminiClient(model_name=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
     for path in files:
         with open(path, encoding="utf-8") as f:
             code = f.read()

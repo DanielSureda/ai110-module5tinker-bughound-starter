@@ -93,7 +93,10 @@ The app passes `MockClient()` in "Heuristic only" mode, not `None`. Because `Moc
 **4. Misleading trace when the API fails (observed in Gemini mode).**
 My first Gemini run used an invalid credential (Google returned `401 UNAUTHENTICATED`). `GeminiClient.complete()` catches *every* exception and returns `""`, so the agent never sees the real error. Its trace said *"LLM output was not parseable JSON. Falling back to heuristics"* and *"LLM returned empty output"*. Those messages blame the model's formatting for what was really an authentication failure. The `"API Error"` branch in `analyze()` and the UI warning that depends on it can never trigger. The results looked identical to heuristic mode, so without reading the trace carefully a user would think Gemini had run and agreed with the heuristics. The fallback kept the agent *safe* (risk decisions were unchanged), but it made the agent *dishonest about its own state*.
 
-**5. False negative on a "weird" input.**
+**5. Gemini removed behavior the user didn't ask it to (`mixed_issues.py`).**
+Gemini's fix deleted `print("computing ratio...")` instead of converting it, and deleted a TODO comment explicitly marked *"this comment is intentional"*. The fixer prompt says "preserve behavior" and "smallest changes", but the model still removed output. The risk report didn't mention either deletion. My new-calls rule only detects *added* calls, so a *removed* call went unnoticed. The fix wasn't auto-applied only because the High-severity label alone pulled the score down to 45.
+
+**6. False negative on a "weird" input.**
 A file containing only a comment gets "low risk, auto-fix YES". That's harmless here, but it shows that "no issues found" is treated the same as "safe", even when there is nothing to analyze.
 
 ---
@@ -102,13 +105,25 @@ A file containing only a comment gets "low risk, auto-fix YES". That's harmless 
 
 **Run 1 (invalid credential, `mixed_issues.py`, `print_spam.py`, `cleanish.py`):** Every Gemini call failed with 401. Gemini mode produced *exactly* the same issues, fixes, scores and auto-fix decisions as heuristic mode, because both steps silently fell back to heuristics (see failure mode #4). Only the trace showed the difference ("Using LLM analyzer" → "Falling back to heuristics"). Lesson: matching outputs across modes doesn't prove the model agreed with you. It may mean the model never ran.
 
-> **TODO: re-run `python run_gemini_compare.py` with a valid AI Studio key and complete the rest of this section.**
+**Model availability:** The starter's default `gemini-flash-lite-latest` and `gemini-2.5-flash` both returned 404 for a new key ("no longer available to new users"), and `gemini-3.8-flash` returned 503 (high demand). Run 2 used **`gemini-3.5-flash-lite`**. Because `GeminiClient` hides these errors too, I could only find this by calling the SDK directly.
 
-Questions to answer from that output:
-- What did Gemini detect that heuristics did not? (Expectation: the division-by-zero masking in `mixed_issues.py`, the unclosed file in `flaky_try_except.py`.)
-- What did heuristics catch consistently? (`print`, bare `except`, `TODO`. They are deterministic, so the results are identical on every run.)
-- How did the proposed fixes differ? (Gemini rewrites the whole file, so it may also rename things or add `with open(...)`, which is more likely to trigger the new-calls and over-editing rules.)
-- Did the risk scorer agree with my intuition?
+**Run 2 (`gemini-3.5-flash-lite`, valid key):**
+
+| File | Heuristic issues → decision | Gemini issues → decision |
+|---|---|---|
+| mixed_issues | print (Low), bare except (High), TODO (Medium) → high, 5, NO | TODO (Low), print (Low), bare except (High, "catches SystemExit / KeyboardInterrupt") → medium, 45, NO |
+| print_spam | print (Low) → medium, 70, NO | print (Low) → medium, 70, NO |
+| cleanish | none → low, 100, YES | none → low, 100, YES |
+
+- **What Gemini detected that heuristics did not:** Not new issues, but better *explanations*. It said *why* a bare `except` is dangerous (it swallows `SystemExit`/`KeyboardInterrupt`). It used different categories ("Correctness", "Readability") and rated the TODO as Low instead of Medium. Neither mode flagged that `return 0` on a division error hides a real bug.
+- **What heuristics caught consistently:** The same three patterns, identical on every run, with fixed labels. They are predictable, but they can't tell intentional `print` output from debug noise.
+- **How the fixes differed:**
+  - *print_spam:* Gemini was **smarter** than the heuristic. It converted only the debug message (`Entering greet()`) to `logger.info` and kept `print("Hello", name)` / `print("Welcome!")`, recognizing them as the function's real output. That avoids the `logging.info("Hello", name)` crash the heuristic fixer introduces.
+  - *mixed_issues:* Gemini **over-edited**. It deleted the `# TODO ... (this comment is intentional)` line and the `print("computing ratio...")` call, so the function no longer prints anything. That's a behavior change the user didn't ask for (see failure mode #6). It also changed `except Exception as e:` to `except Exception:`, which is cleaner than the heuristic version.
+- **Did the risk scorer agree with my intuition?** Mostly. Neither non-trivial fix was auto-applied, and `cleanish` stayed auto-fixable. But the reasons were partly wrong:
+  - For *print_spam*, my new-calls rule flagged Gemini's good fix (a false positive; the change is safe).
+  - For *mixed_issues*, no rule noticed that a `print` call was *deleted*. The score was driven by the severity labels, not by what the fix actually did.
+  - Gemini's lower severities made its version look *less* risky (45 vs 5) even though its fix removed more behavior.
 
 ---
 
@@ -132,4 +147,6 @@ Questions to answer from that output:
 
 **Proposed next improvement (low complexity):** Make "Heuristic only" mode truly offline by passing `client=None` instead of `MockClient()` in `bughound_app.py`. Also add an agent-level check in `propose_fix` that falls back to the heuristic fixer if an LLM rewrite drops function definitions that existed in the original (`def` names in the original ⊄ `def` names in the fix). This would turn failure mode #2 from "show a destructive fix and block it" into "never propose it". It can be tested with the same `ScriptedClient` pattern.
 
-A second small fix, from failure mode #4: let `GeminiClient.complete()` re-raise API exceptions instead of returning `""`. The agent already has `try/except` blocks that log `"API Error: ..."` and fall back, so the trace and the UI warning would finally tell the truth about *why* it fell back.
+Make Rule C symmetric: also penalize calls that exist in the original but are **missing** from the fix. This catches failure mode #5 (Gemini deleting a `print`) with a one-line change to the set difference.
+
+Another small fix, from failure mode #4: let `GeminiClient.complete()` re-raise API exceptions instead of returning `""`. The agent already has `try/except` blocks that log `"API Error: ..."` and fall back, so the trace and the UI warning would finally tell the truth about *why* it fell back.
